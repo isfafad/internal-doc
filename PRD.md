@@ -7,7 +7,7 @@
 | **Status** | Draft — Siap Review & Implementasi MVP |
 | **Target Lingkungan** | On-Premise Ubuntu Server (Private Repo) |
 | **Target Pengguna** | Hingga ~500 pengguna internal aktif |
-| **Arsitektur** | Monorepo (`backend/` Go + Echo, `frontend/` React + Vite TS SPA) |
+| **Arsitektur** | Monorepo (`backend/` Go + Echo + GORM, `frontend/` React + Vite TS SPA) |
 
 ---
 
@@ -181,16 +181,23 @@ flowchart TD
 - **Runtime (Ubuntu Server):**
   - **Opsi A (Disarankan):** Nginx/Caddy menyajikan aset statis `frontend/dist/` (gzip/brotli + cache header) dan reverse-proxy `/api/*` ke binary Go (`127.0.0.1:8080`).
   - **Opsi B (Single Binary):** Folder `frontend/dist/` di-embed ke binary Go menggunakan `//go:embed`, cukup menjalankan 1 service `systemd`.
-- **Database:** Menggunakan service MySQL (Engine **InnoDB**, charset `utf8mb4`) yang sudah tersedia di server dengan schema terpisah (`internal_doc`).
+- **Database & ORM:** Menggunakan service **MySQL** (Engine **InnoDB**, charset `utf8mb4`) yang sudah tersedia di server dengan schema terpisah (`internal_doc`), diakses melalui **GORM** (`gorm.io/gorm` + `gorm.io/driver/mysql`).
 
-### 5.2 Konfigurasi MySQL Connection Pool (Wajib di Go)
-Di `backend/internal/config/`, koneksi `*sql.DB` wajib mengatur connection pool agar tidak membebani server MySQL bersama:
+### 5.2 Konfigurasi GORM & MySQL Connection Pool (Wajib di Go)
+Di `backend/internal/config/`, inisialisasi GORM menggunakan driver `gorm.io/driver/mysql` dengan `PrepareStmt: true` dan `SkipDefaultTransaction: true` (agar query tetap ringan), lalu ambil instance `*sql.DB` via `db.DB()` untuk mengatur connection pool supaya tidak membebani server MySQL bersama:
 ```go
-db.SetMaxOpenConns(25)                 // Sesuaikan dengan kuota koneksi MySQL shared
-db.SetMaxIdleConns(10)                 // Menjaga koneksi hangat tetap efisien
-db.SetConnMaxLifetime(5 * time.Minute) // Mencegah stale connection
-db.SetConnMaxIdleTime(2 * time.Minute)
+db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+	PrepareStmt:            true,
+	SkipDefaultTransaction: true, // Transaksi eksplisit via db.Transaction(...) pada alur upload/approve
+})
+sqlDB, err := db.DB()
+sqlDB.SetMaxOpenConns(25)                 // Sesuaikan dengan kuota koneksi MySQL shared
+sqlDB.SetMaxIdleConns(10)                 // Menjaga koneksi hangat tetap efisien
+sqlDB.SetConnMaxLifetime(5 * time.Minute) // Mencegah stale connection
+sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 ```
+- **Transaksi Atomik:** Alur upload (insert `documents` + `document_approval_steps` + `approval_logs`) dan alur approve/reject (update step + insert `document_signatures` + update dokumen + log) wajib dibungkus `db.Transaction(...)`.
+- **Migrasi Skema:** Model di `backend/internal/models/` didefinisikan dengan struct tag GORM (`InnoDB`, `utf8mb4`) dan dapat disinkronkan melalui `db.AutoMigrate(...)` atau file migrasi SQL terstruktur.
 
 ---
 
@@ -389,7 +396,7 @@ Semua response JSON menyertakan format standar `{ "data": ..., "message": "...",
 ## 11. Rencana Fase Pengembangan (Roadmap)
 
 ### Fase 1 — MVP (Target Rilis Awal)
-1. **Fondasi Monorepo & DB:** Inisialisasi Go Echo, koneksi MySQL + connection pool, migrasi 5 tabel (`users`, `documents`, `document_approval_steps`, `document_signatures`, `approval_logs`), setup React + Vite + proxy `/api`.
+1. **Fondasi Monorepo & DB:** Inisialisasi Go Echo + **GORM** (`gorm.io/driver/mysql`), konfigurasi connection pool via `db.DB()`, definisi model & migrasi 5 tabel (`users`, `documents`, `document_approval_steps`, `document_signatures`, `approval_logs`), setup React + Vite + proxy `/api`.
 2. **Auth & Panel Super Admin:** Login JWT, middleware proteksi route & RBAC (`super_admin`, `general_manager`, `operational_manager`, `user`), seeding akun `super_admin` awal, dan `AdminPanel.tsx`.
 3. **Upload, Protected Streaming & Realtime Countdown:** Upload PDF dengan validasi ketat, simpan ke `backend/storage/pdfs/`, `PdfViewer.tsx` + streaming terproteksi, download backup, dan komponen `RetentionCountdown.tsx` (Hari & Jam menuju 15 hari).
 4. **Approval Baku & Cryptographic Signing Per Tahap:** Rute baku (`User -> Operational Manager -> General Manager`), `SignModal.tsx` (verifikasi PIN/Password), hashing SHA-256 berantai, tanda tangan Ed25519, flatten stempel visual + QR Code di setiap tahap approval, dan halaman `/verify`.
@@ -413,4 +420,4 @@ Semua response JSON menyertakan format standar `{ "data": ..., "message": "...",
 - [ ] Scan QR Code menampilkan data verifikasi rantai approval yang valid; jika file PDF hasil signing diubah isinya (atau stempel di-screenshot/disalin ke file lain), pengecekan integritas file (`/api/verify/file`) melaporkan **Tidak Valid**.
 - [ ] Setiap dokumen aktif menampilkan hitung mundur real-time menuju batas 15 hari dalam format **Hari & Jam** berdasarkan waktu server.
 - [ ] Pada hari ke-15, dokumen otomatis hilang dari daftar & akses user (`storage_status = 'pending_deletion'`), file fisik masih aman di server hingga hari ke-20, dan pada hari ke-20 cron menghapus file fisik dari `backend/storage/pdfs/` (`os.Remove`) lalu memperbarui `storage_status = 'expired'` tanpa menghapus metadata maupun audit log.
-- [ ] Aplikasi berjalan di Ubuntu tanpa runtime Node.js, menggunakan connection pool MySQL yang terkonfigurasi, dan lolos uji seluruh skenario utama.
+- [ ] Aplikasi berjalan di Ubuntu tanpa runtime Node.js, menggunakan **GORM** dengan connection pool MySQL (`db.DB()`) yang terkonfigurasi, dan lolos uji seluruh skenario utama.
